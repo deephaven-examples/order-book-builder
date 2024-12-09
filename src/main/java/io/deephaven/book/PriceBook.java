@@ -1,3 +1,7 @@
+
+// Should we just log the book+lastBy to a system table instead of taking snapshots?
+
+
 package io.deephaven.book;
 
 
@@ -14,7 +18,11 @@ import io.deephaven.util.SafeCloseable;
 import it.unimi.dsi.fastutil.doubles.Double2IntOpenHashMap;
 import it.unimi.dsi.fastutil.doubles.Double2LongOpenHashMap;
 import org.jetbrains.annotations.NotNull;
+import io.deephaven.engine.table.impl.sources.ReinterpretUtils;
 
+import io.deephaven.time.DateTimeUtils;
+import java.time.Instant;
+import java.util.stream.Collectors;
 import java.util.*;
 
 /**
@@ -39,25 +47,39 @@ import java.util.*;
  *     By default, the PriceBook will group input rows that have identical timestamps into a single emitted output row.
  *     If this is not the desired behavior, or you require more fine grained control of the columns used to build the book
  *     you may use the more specific builder method
- *     {@link #build(Table, int, boolean, String, String, String, String, String, String...)}
+ *     {@link #build(Table, Table, int, boolean, String, String, String, String, String, String, String...)}
  * </p>
  * <p></p>
  * <p>
  *      The following example creates a book of depth 5, that does NOT group identical timestamps, and groups input rows by "Symbol" and "Exchange"
  *      <pre>{@code
- *      book = PriceBook.build(orderStream, 5, false, "Timestamp", "OrderSize", "OrderSize", "BookOp", "Price", "Symbol", "Exchange")
+ *      book = PriceBook.build(orderStream, 5, false, "Timestamp", "OrderSize", "OrderSize", "BookOp", "Price", "OrderId", "Symbol", "Exchange")
  *      }</pre>
  *
  */
 public class PriceBook {
     private static final int CHUNK_SIZE = 2048;
-    private static final int SIDE_BUY = 0;
-    private static final int SIDE_SELL = 1;
+    private static final int SIDE_BUY = 1;
+    private static final int SIDE_SELL = 2;
 
+    // These will need to be properly implemented
     private static final int OP_INSERT = 1;
     private static final int OP_REMOVE = 2;
+    private static final int OP_CANCEL = 3;
+    private static final int OP_INTERNAL_FILL = 4;
+    private static final int OP_AWAY_FILL = 5;
 
-    private final Map<Object, BookState> states = new HashMap<>();
+    private static final String BID_PRC_NAME = "Bid_Price";
+    private static final String BID_TIME_NAME = "Bid_Timestamp";
+    private static final String BID_SIZE_NAME = "Bid_Size";
+    private static final String BID_ORDID_NAME = "Bid_OrderId";
+
+    private static final String ASK_PRC_NAME = "Ask_Price";
+    private static final String ASK_TIME_NAME = "Ask_Timestamp";
+    private static final String ASK_SIZE_NAME = "Ask_Size";
+    private static final String ASK_ORDID_NAME = "Ask_OrderId";
+
+    private Map<Object, BookState> states;
     private final boolean batchTimestamps;
     private final int depth;
 
@@ -67,6 +89,7 @@ public class PriceBook {
     private final ColumnSource<Integer> sizeSource;
     private final ColumnSource<Integer> sideSource;
     private final ColumnSource<Integer> opSource;
+    private final ColumnSource<Long> ordIdSource;
 
     private final TupleSource keySource;
     // endregion
@@ -82,16 +105,19 @@ public class PriceBook {
     final ObjectArraySource<double[]> bidPriceResults;
     final ObjectArraySource<long[]> bidTimeResults;
     final ObjectArraySource<int[]> bidSizeResults;
+    final ObjectArraySource<long[]> bidOrdIdResults;
 
     final ObjectArraySource<double[]> askPriceResults;
     final ObjectArraySource<long[]> askTimeResults;
     final ObjectArraySource<int[]> askSizeResults;
+    final ObjectArraySource<long[]> askOrdIdResults;
 
     // endregion
 
     private final boolean sourceIsBlink;
 
     private PriceBook(@NotNull final Table table,
+                      final Table snapshot,
                       final int depth,
                       final boolean batchTimestamps,
                       @NotNull String timestampColumnName,
@@ -99,18 +125,24 @@ public class PriceBook {
                       @NotNull String sideColumnName,
                       @NotNull String opColumnName,
                       @NotNull String priceColumnName,
+                      @NotNull String ordIdColumnName,
                       @NotNull String... groupingCols) {
         final QueryTable source = (QueryTable) table.coalesce();
         this.batchTimestamps = batchTimestamps;
         this.depth = depth;
         this.sourceIsBlink = BlinkTableTools.isBlink(source);
 
+        // Need to set states
+        this.states = new HashMap<>();
+
+
         // Begin by getting references to the column sources from the input table to process later.
-        this.timeSource = source.getColumnSource(timestampColumnName).reinterpret(long.class);
+        this.timeSource = ReinterpretUtils.instantToLongSource(source.getColumnSource(timestampColumnName));
         this.priceSource = source.getColumnSource(priceColumnName);
         this.sizeSource = source.getColumnSource(sizeColumnName);
         this.sideSource = source.getColumnSource(sideColumnName);
         this.opSource = source.getColumnSource(opColumnName);
+        this.ordIdSource = source.getColumnSource(ordIdColumnName);
 
         // Since we may group by more than one column (say Symbol, Exchange) we want to create a single key object to look into
         // the book state map.  Packing the key sources into a tuple does this neatly.
@@ -136,34 +168,77 @@ public class PriceBook {
         bidPriceResults = new ObjectArraySource<>(double[].class);
         bidTimeResults = new ObjectArraySource<>(long[].class);
         bidSizeResults = new ObjectArraySource<>(int[].class);
-        columnSourceMap.put("Bid_Price", bidPriceResults);
-        columnSourceMap.put("Bid_Timestamp", bidTimeResults);
-        columnSourceMap.put("Bid_Size", bidSizeResults);
+        bidOrdIdResults = new ObjectArraySource<>(long[].class);
+        columnSourceMap.put(BID_PRC_NAME, bidPriceResults);
+        columnSourceMap.put(BID_TIME_NAME, bidTimeResults);
+        columnSourceMap.put(BID_SIZE_NAME, bidSizeResults);
+        columnSourceMap.put(BID_ORDID_NAME, bidOrdIdResults);
 
         askPriceResults = new ObjectArraySource<>(double[].class);
         askTimeResults = new ObjectArraySource<>(long[].class);
         askSizeResults = new ObjectArraySource<>(int[].class);
-        columnSourceMap.put("Ask_Price", askPriceResults);
-        columnSourceMap.put("Ask_Timestamp", askTimeResults);
-        columnSourceMap.put("Ask_Size", askSizeResults);
+        askOrdIdResults = new ObjectArraySource<>(long[].class);
+        columnSourceMap.put(ASK_PRC_NAME, askPriceResults);
+        columnSourceMap.put(ASK_TIME_NAME, askTimeResults);
+        columnSourceMap.put(ASK_SIZE_NAME, askSizeResults);
+        columnSourceMap.put(ASK_ORDID_NAME, askOrdIdResults);
 
-        // Finally, create the result table for the user
+        // Set result table
         final OperationSnapshotControl snapshotControl =
                 source.createSnapshotControlIfRefreshing(OperationSnapshotControl::new);
 
         final MutableObject<QueryTable> result = new MutableObject<>();
         final MutableObject<BookListener> listenerHolder = new MutableObject<>();
+        final long initialRowCount;
+        final Map<Object, BookState> tempStates;
+        final Context ctx = new Context(depth);
+
+        if (snapshot != null) {
+            // Process state from snapshot here and just make a copy in the initializeWithSnapshot
+            // context, so we dont keep re-processing things if that init fails
+            tempStates = processInitBook(snapshot, groupingCols);
+
+            // Record changes to initialize the output table
+            final long timeNowNanos = DateTimeUtils.epochNanos(DateTimeUtils.now());
+            for (var entry : tempStates.entrySet()) {
+                recordChange(ctx, entry.getValue(), timeNowNanos, entry.getKey());
+            }
+
+            // Keep track of rows
+            initialRowCount = ctx.rowsAdded;
+
+        } else {
+            tempStates = null;
+            initialRowCount = 0;
+        }
+
+
+        // result table will be the snapshot + any new data from the source
         QueryTable.initializeWithSnapshot("bookBuilder", snapshotControl,
                 (prevRequested, beforeClock) -> {
+
+                    // Deep copy states
+                    if (snapshot != null && snapshotControl != null) {
+                        this.states = tempStates.entrySet()
+                                    .stream()
+                                    .collect(Collectors.toMap(
+                                        Map.Entry::getKey,
+                                        entry -> entry.getValue().deepCopy()));
+                    }
+
                     final boolean usePrev = prevRequested && source.isRefreshing();
 
                     // Initialize the internal state by processing the entire input table.  This will be done asynchronously from
                     // the LTM thread and so it must know if it should use previous values or current values.
-                    final long rowsAdded = processAdded(usePrev ? source.getRowSet().prev() : source.getRowSet(), usePrev);
+                    processAdded(usePrev ? source.getRowSet().prev() : source.getRowSet(), usePrev, ctx); //
 
+
+                    // New book table
                     final QueryTable bookTable = new QueryTable(
-                            (rowsAdded == 0 ? RowSetFactory.empty() : RowSetFactory.fromRange(0, rowsAdded - 1)).toTracking()
+                            (RowSetFactory.flat(ctx.rowsAdded)).toTracking()
                             , columnSourceMap);
+
+
                     if (snapshotControl != null) {
                         columnSourceMap.values().forEach(ColumnSource::startTrackingPrevValues);
                         bookTable.setRefreshing(true);
@@ -197,7 +272,8 @@ public class PriceBook {
         } else {
             bookListener = null;
         }
-    }
+}
+
 
     /**
      * Process all the added rows, potentially using previous values.
@@ -207,9 +283,9 @@ public class PriceBook {
      * @return the number of new rows emitted to the result.
      */
     @SuppressWarnings("unchecked")
-    private long processAdded(RowSet added, boolean usePrev) {
+    private long processAdded(RowSet added, boolean usePrev, Context ctx_) {
         // First create the context object in a try-with-resources so it gets automatically cleaned up when we're done.
-        try(final Context ctx = new Context(depth)) {
+        try(final Context ctx = ctx_ == null ? new Context(depth) : ctx_) {
             // Next we get an iterator into the added index so that we can process the update in chunks.
             final RowSequence.Iterator okit = added.getRowSequenceIterator();
 
@@ -220,6 +296,7 @@ public class PriceBook {
             final ChunkSource.FillContext sizefc = ctx.makeFillContext(sizeSource);
             final ChunkSource.FillContext sidefc = ctx.makeFillContext(sideSource);
             final ChunkSource.FillContext opfc = ctx.makeFillContext(opSource);
+            final ChunkSource.FillContext oifc = ctx.makeFillContext(ordIdSource);
             final ChunkSource.FillContext keyfc = ctx.makeFillContext(keySource);
 
             BookState currentState = null;
@@ -241,6 +318,7 @@ public class PriceBook {
                     sideSource.fillPrevChunk(sidefc, (WritableChunk<? super Values>) ctx.sideChunk, nextKeys);
                     sizeSource.fillPrevChunk(sizefc, (WritableChunk<? super Values>) ctx.sizeChunk, nextKeys);
                     priceSource.fillPrevChunk(pricefc, (WritableChunk<? super Values>) ctx.priceChunk, nextKeys);
+                    ordIdSource.fillPrevChunk(oifc, (WritableChunk<? super Values>) ctx.ordIdChunk, nextKeys);
                     timeSource.fillPrevChunk(timefc, (WritableChunk<? super Values>) ctx.timeChunk, nextKeys);
                 } else {
                     keySource.fillChunk(keyfc, (WritableChunk<? super Values>) ctx.keyChunk, nextKeys);
@@ -248,6 +326,7 @@ public class PriceBook {
                     sideSource.fillChunk(sidefc, (WritableChunk<? super Values>) ctx.sideChunk, nextKeys);
                     sizeSource.fillChunk(sizefc, (WritableChunk<? super Values>) ctx.sizeChunk, nextKeys);
                     priceSource.fillChunk(pricefc, (WritableChunk<? super Values>) ctx.priceChunk, nextKeys);
+                    ordIdSource.fillChunk(pricefc, (WritableChunk<? super Values>) ctx.ordIdChunk, nextKeys);
                     timeSource.fillChunk(timefc, (WritableChunk<? super Values>) ctx.timeChunk, nextKeys);
                 }
 
@@ -277,9 +356,10 @@ public class PriceBook {
                     final int size = ctx.sizeChunk.get(ii);
                     final int side = ctx.sideChunk.get(ii);
                     final int op = ctx.opChunk.get(ii);
+                    final long ordId = ctx.ordIdChunk.get(ii);
                     final long timestamp = ctx.timeChunk.get(ii);
 
-                    batchUpdated |= currentState.update(timestamp, price, size, side, op);
+                    batchUpdated |= currentState.update(timestamp, price, size, side, op, ordId);
 
                     // We should only log a row if we are either not batching,  or the timestamp changed
                     final boolean logRowGate = (!batchTimestamps || timestamp != lastTime);
@@ -303,6 +383,98 @@ public class PriceBook {
 
             return ctx.rowsAdded;
         }
+    }
+
+    /**
+     * Process all rows from a book table snapshot
+     *
+     * @param t the snapshot of the book table
+     * @param groupings the grouping columns of the book table
+     * @return the Map of grouping keys to BookState
+     */
+    final Map<Object, BookState> processInitBook(final Table t, String... groupings) {
+        // Must be static
+        assert !t.isRefreshing();
+
+        final Map<Object, BookState> initStates = new HashMap<>();
+        final ColumnSource<long[]> bidTSSource = t.getColumnSource(BID_TIME_NAME);
+        final ColumnSource<long[]> askTSSource = t.getColumnSource(ASK_TIME_NAME);
+        final ColumnSource<int[]> bidSizesSource = t.getColumnSource(BID_SIZE_NAME);
+        final ColumnSource<int[]> askSizesSource = t.getColumnSource(ASK_SIZE_NAME);
+        final ColumnSource<double[]> bidsSource = t.getColumnSource(BID_PRC_NAME);
+        final ColumnSource<double[]> asksSource = t.getColumnSource(ASK_PRC_NAME);
+        final ColumnSource<long[]> bidOrdIdSource = t.getColumnSource(BID_ORDID_NAME);
+        final ColumnSource<long[]> askOrdIdSource = t.getColumnSource(ASK_ORDID_NAME);
+
+
+        final List<ColumnSource<?>> groupingSources = new ArrayList<>();
+        for (final String grouping : groupings) {
+            final ColumnSource<?> colSource = t.getColumnSource(grouping);
+            groupingSources.add(colSource);
+        }
+
+        TupleSource snapKeySource = TupleSourceFactory.makeTupleSource(Arrays.stream(groupings).map(t::getColumnSource).toArray(ColumnSource[]::new));
+
+        try(final InitContext context = new InitContext(depth, groupingSources)) {
+            // Next we get an iterator into the added index so that we can process the update in chunks.
+            final RowSequence.Iterator okit = t.getRowSet().getRowSequenceIterator();
+
+            final ChunkSource.FillContext bidTimeFc = context.makeFillContext(bidTSSource);
+            final ChunkSource.FillContext askTimeFc = context.makeFillContext(askTSSource);
+            final ChunkSource.FillContext bidSizeFc = context.makeFillContext(bidSizesSource);
+            final ChunkSource.FillContext askSizeFc = context.makeFillContext(askSizesSource);
+            final ChunkSource.FillContext bidPriceFc = context.makeFillContext(bidsSource);
+            final ChunkSource.FillContext askPriceFc = context.makeFillContext(asksSource);
+            final ChunkSource.FillContext bidOrdIdFc = context.makeFillContext(bidOrdIdSource);
+            final ChunkSource.FillContext askOrdIdFc = context.makeFillContext(askOrdIdSource);
+            final ChunkSource.FillContext[] groupingfc = new ChunkSource.FillContext[groupingSources.size()];
+            for (int i = 0; i < groupingSources.size(); i++) {
+                groupingfc[i] = context.makeFillContext(groupingSources.get(i));
+            }
+
+            while (okit.hasMore()) {
+                context.sc.reset();
+
+                // Grab up to the next CHUNK_SIZE rows
+                final RowSequence nextKeys = okit.getNextRowSequenceWithLength(CHUNK_SIZE);
+
+                bidTSSource.fillChunk(bidTimeFc, (WritableChunk<? super Values>) context.bidTimeChunk, nextKeys);
+                askTSSource.fillChunk(askTimeFc, (WritableChunk<? super Values>) context.askTimeChunk, nextKeys);
+                bidSizesSource.fillChunk(bidSizeFc, (WritableChunk<? super Values>) context.bidSizeChunk, nextKeys);
+                askSizesSource.fillChunk(askSizeFc, (WritableChunk<? super Values>) context.askSizeChunk, nextKeys);
+                bidsSource.fillChunk(bidPriceFc, (WritableChunk<? super Values>) context.bidPriceChunk, nextKeys);
+                asksSource.fillChunk(askPriceFc, (WritableChunk<? super Values>) context.askPriceChunk, nextKeys);
+                bidOrdIdSource.fillChunk(bidOrdIdFc, (WritableChunk<? super Values>) context.bidOrdIdChunk, nextKeys);
+                askOrdIdSource.fillChunk(askOrdIdFc, (WritableChunk<? super Values>) context.askOrdIdChunk, nextKeys);
+
+                for (int i = 0; i < groupingSources.size(); i++) {
+                    groupingSources.get(i).fillChunk(groupingfc[i], (WritableChunk<? super Values>) context.groupingChunks.get(i), nextKeys);
+                }
+
+                for (int ii = 0; ii < nextKeys.size(); ii++) {
+                    final int finalII = ii;
+                    final Object key = snapKeySource.createTuple(finalII);
+
+                    if (initStates.get(key) == null) {
+                        initStates.put(key, new BookState(depth,
+                                context.bidTimeChunk.get(ii),
+                                context.askTimeChunk.get(ii),
+                                context.bidSizeChunk.get(ii),
+                                context.askSizeChunk.get(ii),
+                                context.bidPriceChunk.get(ii),
+                                context.askPriceChunk.get(ii),
+                                context.bidOrdIdChunk.get(ii),
+                                context.askOrdIdChunk.get(ii)
+                                ));
+
+                    } else {
+                        throw new IllegalArgumentException("Input book must have only one key per row");
+                    }
+                }
+            }
+        }
+
+        return initStates;
     }
 
     /**
@@ -330,11 +502,11 @@ public class PriceBook {
 
         // Fill out the bid columns
         fillFrom(nextIndex, newSize, state.bids, ctx, Comparator.reverseOrder(),
-                bidPriceResults, bidTimeResults, bidSizeResults);
+                bidPriceResults, bidTimeResults, bidSizeResults, bidOrdIdResults);
 
         // Fill out the ask columns
         fillFrom(nextIndex, newSize, state.asks, ctx, Comparator.naturalOrder(),
-                askPriceResults, askTimeResults, askSizeResults);
+                askPriceResults, askTimeResults, askSizeResults, askOrdIdResults);
 
         // Increment the number of rows added.
         ctx.rowsAdded++;
@@ -357,11 +529,13 @@ public class PriceBook {
                           Comparator<? super Double> comparator,
                           WritableColumnSource<double[]> priceDestination,
                           WritableColumnSource<long[]> timeDestination,
-                          WritableColumnSource<int[]> sizeDestination) {
+                          WritableColumnSource<int[]> sizeDestination,
+                          WritableColumnSource<long[]> ordIdDestination) {
         final int count = book.bestPrices.size();
         final double[] prices = new double[count];
         final long[] times = new long[count];
         final int[] sizes = new int[count];
+        final long[] ordIds = new long[count];
         // First copy the best prices from the book into our temporary array and sort it appropriately
         Arrays.sort(book.bestPrices.toArray(ctx.priceBuf), 0, book.bestPrices.size(), comparator);
 
@@ -371,6 +545,7 @@ public class PriceBook {
             prices[ii] = price;
             times[ii] = book.timestampMap.get(price);
             sizes[ii] = book.sizeMap.get(price);
+            ordIds[ii] = book.ordIdMap.get(price);
         }
 
         priceDestination.ensureCapacity(newSize);
@@ -381,6 +556,9 @@ public class PriceBook {
 
         sizeDestination.ensureCapacity(newSize);
         sizeDestination.set(destination, sizes);
+
+        ordIdDestination.ensureCapacity(newSize);
+        ordIdDestination.set(destination, ordIds);
     }
 
     /**
@@ -395,23 +573,94 @@ public class PriceBook {
     private static class Book {
         private final MinMaxPriorityQueue<Double> bestPrices;
         private final PriorityQueue<Double> overflowPrices;
-        private final Double2IntOpenHashMap sizeMap = new Double2IntOpenHashMap();
-        private final Double2LongOpenHashMap timestampMap = new Double2LongOpenHashMap();
+        private final Double2IntOpenHashMap sizeMap;
+        private final Double2LongOpenHashMap timestampMap;
+        private final Double2LongOpenHashMap ordIdMap;
 
-        private final long depth;
+        private final int depth;
         private final Comparator<Double> comparator;
+
+        Book(int depth, 
+                Comparator<Double> comparator, 
+                long[] timeArr, 
+                int[] sizeArr,
+                double[] priceArr,
+                long[] ordIdArr) {
+
+            this.depth = depth;
+            this.comparator = comparator;
+            this.sizeMap = new Double2IntOpenHashMap(priceArr, sizeArr);
+            this.timestampMap = new Double2LongOpenHashMap(priceArr, timeArr);
+            this.ordIdMap = new Double2LongOpenHashMap(priceArr, ordIdArr);
+            this.sizeMap.defaultReturnValue(-1);
+            this.timestampMap.defaultReturnValue(-1);
+            this.ordIdMap.defaultReturnValue(-1);
+
+            // Insert prices into minmax q ...
+            bestPrices = MinMaxPriorityQueue.orderedBy(comparator).maximumSize(depth).create();
+            for(int ii = 0; ii < priceArr.length; ii++) {
+                bestPrices.add(priceArr[ii]);
+            }
+
+            overflowPrices = new PriorityQueue<>(comparator);
+        }
+
 
         Book(int depth, Comparator<Double> comparator) {
             this.depth = depth;
             this.comparator = comparator;
+            this.sizeMap = new Double2IntOpenHashMap();
+            this.timestampMap = new Double2LongOpenHashMap();
+            this.ordIdMap = new Double2LongOpenHashMap();
             this.sizeMap.defaultReturnValue(-1);
             this.timestampMap.defaultReturnValue(-1);
+            this.ordIdMap.defaultReturnValue(-1);
             bestPrices = MinMaxPriorityQueue.orderedBy(comparator).maximumSize(depth).create();
             overflowPrices = new PriorityQueue<>(comparator);
         }
 
+
+        // Constructor for copy
+        Book(int depth, 
+                Comparator<Double> comparator, 
+                Double2IntOpenHashMap sizeMap, 
+                Double2LongOpenHashMap timestampMap,
+                Double2LongOpenHashMap ordIdMap,
+                MinMaxPriorityQueue<Double> bestPrices,
+                PriorityQueue overflowPrices) {
+
+            this.depth = depth;
+            this.comparator = comparator;
+            this.sizeMap = sizeMap;
+            this.timestampMap = timestampMap;
+            this.ordIdMap = ordIdMap;
+            this.sizeMap.defaultReturnValue(-1);
+            this.timestampMap.defaultReturnValue(-1);
+            this.ordIdMap.defaultReturnValue(-1);
+            this.bestPrices = bestPrices;
+            this.overflowPrices = overflowPrices;
+        }
+
+        private Book deepCopy() {
+
+            MinMaxPriorityQueue<Double> bestPricesCopy = MinMaxPriorityQueue.create();
+            for (Double element : this.bestPrices) {
+                bestPricesCopy.add(element.doubleValue()); 
+            }
+
+            PriorityQueue<Double> overflowPricesCopy = new PriorityQueue<Double>(overflowPrices);
+
+            return new Book(this.depth, this.comparator, 
+                (Double2IntOpenHashMap) this.sizeMap.clone(), 
+                (Double2LongOpenHashMap) this.timestampMap.clone(),
+                (Double2LongOpenHashMap) this.ordIdMap.clone(),
+                (MinMaxPriorityQueue<Double>) bestPricesCopy,
+                (PriorityQueue<Double>) overflowPricesCopy);
+        }
+
+
         /**
-         * Update the specified price in the book.  If the price was new and larger than the any of the prices in the
+         * Update the specified price in the book.  If the price was new and larger than any of the prices in the
          * bestPrices queue, the last price in the bestPrices queue is moved to the backlog and the new price is inserted
          * into the bestPrices, otherwise it is inserted directly into the backlog.
          *
@@ -420,8 +669,9 @@ public class PriceBook {
          * @param time the order time
          * @return true of the price was added
          */
-        private boolean updatePrice(double price, int size, long time) {
+        private boolean updatePrice(double price, int size, long time, long ordId) {
             final long prevSize = sizeMap.put(price, size);
+            final long prevOrdId = ordIdMap.put(price, ordId);
             final long prevTime = timestampMap.put(price, time);
 
             // It's a new price!
@@ -441,7 +691,7 @@ public class PriceBook {
                 return true;
             }
 
-            return prevSize != size || prevTime != time;
+            return prevSize != size || prevTime != time || prevOrdId != ordId;
         }
 
         /**
@@ -468,6 +718,7 @@ public class PriceBook {
 
             sizeMap.remove(price);
             timestampMap.remove(price);
+            ordIdMap.remove(price);
 
             return wasRemoved;
         }
@@ -491,9 +742,33 @@ public class PriceBook {
         final Book bids;
         final Book asks;
 
+        BookState(int depth,
+                  long[] bidTimeArr,
+                  long[] askTimeArr,
+                  int[] bidSizeArr,
+                  int[] askSizeArr,
+                  double[] bidPriceArr,
+                  double[] askPriceArr,
+                  long[] bidOrdIdArr,
+                  long[] askOrdIdArr) {
+
+            bids = new Book(depth, Comparator.reverseOrder(), bidTimeArr, bidSizeArr, bidPriceArr, bidOrdIdArr);
+            asks = new Book(depth, Comparator.naturalOrder(), askTimeArr, askSizeArr, askPriceArr, askOrdIdArr);
+         
+        }
+
         BookState(int depth) {
             bids = new Book(depth, Comparator.reverseOrder());
             asks = new Book(depth, Comparator.naturalOrder());
+        }
+
+        BookState(Book bidsBook, Book asksBook) {
+            bids = bidsBook;
+            asks = asksBook;
+        }
+
+        private BookState deepCopy() {
+            return new BookState(this.bids.deepCopy(), this.asks.deepCopy());
         }
 
         /**
@@ -511,7 +786,8 @@ public class PriceBook {
                               final double price,
                               final int size,
                               final int side,
-                              final int op) {
+                              final int op,
+                              final long ordId) {
             final Book book = (side == SIDE_SELL) ? asks: bids;
 
             // Remove this price from the book entirely.
@@ -519,7 +795,7 @@ public class PriceBook {
                 return book.removeFrom(price);
             }
 
-            return book.updatePrice(price, size, time);
+            return book.updatePrice(price, size, time, ordId);
         }
     }
 
@@ -537,6 +813,7 @@ public class PriceBook {
         final WritableIntChunk<?> sizeChunk;
         final WritableIntChunk<?> sideChunk;
         final WritableIntChunk<?> opChunk;
+        final WritableLongChunk<?> ordIdChunk;
         final WritableObjectChunk<?, ? extends Values> keyChunk;
 
         /*
@@ -566,6 +843,7 @@ public class PriceBook {
             sizeChunk  = WritableIntChunk.makeWritableChunk(CHUNK_SIZE);
             sideChunk  = WritableIntChunk.makeWritableChunk(CHUNK_SIZE);
             opChunk    = WritableIntChunk.makeWritableChunk(CHUNK_SIZE);
+            ordIdChunk = WritableLongChunk.makeWritableChunk(CHUNK_SIZE);
             keyChunk   = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
         }
 
@@ -582,7 +860,83 @@ public class PriceBook {
             sizeChunk.close();
             sideChunk.close();
             opChunk.close();
+            ordIdChunk.close();
             keyChunk.close();
+        }
+
+        /**
+         * Just a helper method to create fill contexts and save them so they can be cleaned up neatly on close.
+         *
+         * @param cs the column source
+         * @return a new fill context for that source.
+         */
+        ChunkSource.FillContext makeFillContext(ChunkSource<?> cs) {
+            final ChunkSource.FillContext fc = cs.makeFillContext(CHUNK_SIZE, sc);
+            fillContexts.add(fc);
+            return fc;
+        }
+    }
+
+    private static class InitContext implements SafeCloseable {
+        /*
+         * Each of these WriteableChunks are used to process the update data more efficiently in linear chunks
+         * instead of iterating over an index.  This avoids virtual method calls and is much more cache-friendly
+         */
+        final WritableObjectChunk<long[], ?> bidTimeChunk;
+        final WritableObjectChunk<long[], ?> askTimeChunk;
+        final WritableObjectChunk<int[], ?> bidSizeChunk;
+        final WritableObjectChunk<int[], ?> askSizeChunk;
+        final WritableObjectChunk<double[], ?> bidPriceChunk;
+        final WritableObjectChunk<double[], ?> askPriceChunk;
+        final WritableObjectChunk<long[], ?> bidOrdIdChunk;
+        final WritableObjectChunk<long[], ?> askOrdIdChunk;
+        final List<WritableObjectChunk<?, ?>> groupingChunks;
+
+        /*
+         * The SharedContext and FillContexts are used by the column sources when they copy data into the chunks
+         * above in order to share resources within a single update cycle.
+         */
+        final SharedContext sc;
+        final List<ChunkSource.FillContext> fillContexts = new ArrayList<>(10);
+
+        InitContext(int depth, List<ColumnSource<?>> groupingSources) {
+            sc = SharedContext.makeSharedContext();
+            bidTimeChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+            askTimeChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+            bidSizeChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+            askSizeChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+            bidPriceChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+            askPriceChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+            bidOrdIdChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+            askOrdIdChunk = WritableObjectChunk.makeWritableChunk(CHUNK_SIZE);
+
+            groupingChunks = new ArrayList<>();
+            for (int i = 0; i < groupingSources.size(); i++) {
+                groupingChunks.add(WritableObjectChunk.makeWritableChunk(CHUNK_SIZE));
+            }
+        }
+
+        /**
+         * At the end of an update cycle this must be invoked to close and release any shared resources that were claimed
+         * <p>
+         * during the update cycle.
+         */
+        @Override
+        public void close() {
+            sc.close();
+            fillContexts.forEach(ChunkSource.FillContext::close);
+            bidTimeChunk.close();
+            askTimeChunk.close();
+            bidSizeChunk.close();
+            askSizeChunk.close();
+            bidPriceChunk.close();
+            askPriceChunk.close();
+            bidOrdIdChunk.close();
+            askOrdIdChunk.close();
+
+            for (final WritableChunk<?> chunk : groupingChunks) {
+                chunk.close();
+            }
         }
 
         /**
@@ -659,7 +1013,7 @@ public class PriceBook {
                 }
 
                 // First process all of the new rows
-                final long rowsAdded = processAdded(upstream.added(), false);
+                final long rowsAdded = processAdded(upstream.added(), false, null);
 
                 // Handle the case where the input rows generate no book state changes,  we don't want to accidentally
                 // try to inject a -1 into the row set.
@@ -680,11 +1034,13 @@ public class PriceBook {
         }
     }
 
+
     /**
      * Build a book of bid and ask prices with the specified number of levels from the requested table, grouping input rows by the
      * specified set of grouping columns.  Levels will be represented as a set of columns (Price, Time, Size) for each level.
      *
      * @param source the table with the source data
+     * @param snapshot the table with the book
      * @param depth the desired book depth
      * @param batchTimestamps set to true to batch input rows with identical timestamps into the a single output row.
      * @param timestampColumnName the name of the source timestamp column
@@ -692,12 +1048,14 @@ public class PriceBook {
      * @param sideColumnName the name of the source side column
      * @param opColumnName the name of the source book-op column
      * @param priceColumnName the name of the price column
+     * @param ordIdColumnName the name of the Order ID column
      * @param groupingCols the columns to group the source table by
      *
      * @return a new table representing the current state of the book.  This table will update as the source table updates.
      */
     @SuppressWarnings("unused")
     public static QueryTable build(@NotNull Table source,
+                                   Table snapshot,
                                    int depth,
                                    boolean batchTimestamps,
                                    @NotNull String timestampColumnName,
@@ -705,8 +1063,10 @@ public class PriceBook {
                                    @NotNull String sideColumnName,
                                    @NotNull String opColumnName,
                                    @NotNull String priceColumnName,
+                                   @NotNull String ordIdColumnName,
                                    @NotNull String... groupingCols) {
         final PriceBook book = new PriceBook(source,
+                snapshot,
                 depth,
                 batchTimestamps,
                 timestampColumnName,
@@ -714,6 +1074,7 @@ public class PriceBook {
                 sideColumnName,
                 opColumnName,
                 priceColumnName,
+                ordIdColumnName,
                 groupingCols);
 
         return book.resultTable;
